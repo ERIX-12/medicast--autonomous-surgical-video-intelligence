@@ -1,5 +1,5 @@
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { Play, Square, Activity, Menu, X, Zap, Upload, Timer, Gauge, Shield, User, LogOut, History, Volume2, VolumeX } from 'lucide-react';
+import { Play, Square, Activity, Menu, X, Zap, Upload, Timer, Gauge, Shield, User, LogOut, History, Volume2, VolumeX, Monitor } from 'lucide-react';
 import ProcedureSelector from './ProcedureSelector';
 import VideoPlayer from './VideoPlayer';
 import ZonePanel from './ZonePanel';
@@ -16,6 +16,7 @@ import DebriefChat from './DebriefChat';
 import VideoUploader from './VideoUploader';
 import AuthModal from './AuthModal';
 import SessionHistory from './SessionHistory';
+import SurgicalSuiteHUD from './SurgicalSuiteHUD';
 import { useAnalysisEngine } from '../hooks/useAnalysisEngine';
 import { useRealtime } from '../hooks/useRealtime';
 import { useTelemetry } from '../hooks/useTelemetry';
@@ -26,6 +27,7 @@ import type { ProcedureKnowledge } from '../data/types';
 export default function Dashboard() {
   const [procedure, setProcedure] = useState<ProcedureKnowledge | null>(null);
   const [phase, setPhase] = useState<'setup' | 'running' | 'completed'>('setup');
+  const [viewMode, setViewMode] = useState<'dashboard' | 'hud'>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoSource, setVideoSource] = useState<'file' | 'youtube' | null>(null);
@@ -38,7 +40,7 @@ export default function Dashboard() {
   const mainRef = useRef<HTMLDivElement>(null);
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
 
-  const { user, loading: authLoading, signOut } = useAuth();
+  const { user, loading: authLoading, signOut, getToken } = useAuth();
 
   const {
     isAnalyzing,
@@ -48,6 +50,7 @@ export default function Dashboard() {
     startAnalysis,
     stopAnalysis,
     sessionId,
+    loadPastSession,
   } = useAnalysisEngine();
 
   const { liveAnalyses } = useRealtime(sessionId);
@@ -118,7 +121,23 @@ export default function Dashboard() {
   const handleStart = useCallback(async () => {
     if (!procedure) return;
     setSessionTimer(0);
+
+    let effectiveUrl = videoUrl;
+
+    if (!effectiveUrl) {
+      effectiveUrl = 'https://www.youtube.com/watch?v=0yGkWuQp6qE';
+      setVideoUrl(effectiveUrl);
+      setVideoSource('youtube');
+      setYoutubeVideoId('0yGkWuQp6qE');
+    }
+
     setPhase('running');
+
+    // Trigger play directly on user gesture
+    setTimeout(() => {
+      videoPlayerRef.current?.play().catch(e => console.log("Play on handleStart:", e));
+    }, 50);
+
     const frameProvider = () => {
       const canvas = videoPlayerRef.current?.captureFrame();
       if (!canvas) return null;
@@ -130,7 +149,7 @@ export default function Dashboard() {
     const videoDurationGetter = () => {
       return videoPlayerRef.current?.getDuration() ?? 0;
     };
-    startAnalysis(procedure, 0, videoUrl || undefined, frameProvider, videoEndChecker, videoDurationGetter);
+    startAnalysis(procedure, 0, effectiveUrl || undefined, frameProvider, videoEndChecker, videoDurationGetter);
   }, [procedure, startAnalysis, videoUrl]);
 
   const handleStop = useCallback(() => {
@@ -279,6 +298,21 @@ export default function Dashboard() {
 
           {/* Right Actions */}
           <div className="ml-auto flex items-center gap-2">
+            {/* OR Surgical Suite HUD Mode Switcher */}
+            <button
+              onClick={() => setViewMode(viewMode === 'hud' ? 'dashboard' : 'hud')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 font-mono text-[10px] font-bold tracking-wider uppercase transition-all duration-300 rounded border cursor-pointer ${
+                viewMode === 'hud'
+                  ? 'bg-accent/20 text-accent border-accent shadow-[0_0_15px_rgba(20,184,166,0.4)]'
+                  : 'bg-surface hover:bg-surface-hover text-foreground border-border hover:border-accent/40'
+              }`}
+              title="Switch to Full-Screen Operating Room Surgical Suite HUD Monitor"
+            >
+              <Monitor className={`w-3.5 h-3.5 ${viewMode === 'hud' ? 'text-accent animate-pulse' : 'text-foreground-muted'}`} />
+              <span>{viewMode === 'hud' ? 'STANDARD DASHBOARD' : 'OR SURGICAL MONITOR HUD'}</span>
+            </button>
+
+            <div className="w-px h-6 bg-border" />
             {/* Voice Alerts Toggle */}
             <button
               onClick={() => setVoiceAlertsEnabled(!voiceAlertsEnabled)}
@@ -410,7 +444,19 @@ export default function Dashboard() {
       {/* ================================================================
           MAIN CONTENT
           ================================================================ */}
-      <main ref={mainRef} className="max-w-[1600px] mx-auto p-4 sm:p-6">
+      {viewMode === 'hud' ? (
+        <SurgicalSuiteHUD
+          procedure={procedure}
+          videoUrl={videoUrl}
+          videoSource={videoSource}
+          youtubeVideoId={youtubeVideoId}
+          isAnalyzing={isAnalyzing}
+          telemetry={telemetry}
+          onClose={() => setViewMode('dashboard')}
+          onToggleAnalysis={isAnalyzing ? handleStop : handleStart}
+        />
+      ) : (
+        <main ref={mainRef} className="max-w-[1600px] mx-auto p-4 sm:p-6">
         {/* Auth Modal */}
         {authModalOpen && <AuthModal onClose={() => setAuthModalOpen(false)} />}
 
@@ -445,7 +491,14 @@ export default function Dashboard() {
             <div className="grid lg:grid-cols-[420px_1fr] gap-6">
               {/* Left Column */}
               <div className="space-y-5">
-                <ProcedureSelector onSelect={setProcedure} />
+                <ProcedureSelector onSelect={(proc) => {
+                  setProcedure(proc);
+                  if (!videoUrl) {
+                    setVideoUrl('https://www.youtube.com/watch?v=0yGkWuQp6qE');
+                    setVideoSource('youtube');
+                    setYoutubeVideoId('0yGkWuQp6qE');
+                  }
+                }} />
 
                 <div className="bg-surface border border-border">
                   <div className="px-4 py-3 border-b border-border flex items-center gap-2">
@@ -657,6 +710,7 @@ export default function Dashboard() {
           </div>
         )}
       </main>
+      )}
 
       {/* Footer */}
       {phase !== 'setup' && (
@@ -670,6 +724,35 @@ export default function Dashboard() {
             <div className="flex items-center gap-2 text-[10px] font-mono text-foreground-muted">
               <Gauge className="w-3 h-3" />
               <span>Autonomous Surgical Video Intelligence</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Session History Sidebar Drawer */}
+      {historyOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-sm" onClick={() => setHistoryOpen(false)}>
+          <div className="w-full max-w-md bg-surface border-l border-border h-full flex flex-col shadow-2xl animate-slide-left" onClick={e => e.stopPropagation()}>
+            <div className="px-4 py-3 border-b border-border flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-accent" />
+                <h3 className="text-sm font-semibold font-heading text-foreground uppercase tracking-wider">Analysis History</h3>
+              </div>
+              <button
+                onClick={() => setHistoryOpen(false)}
+                className="p-1 text-foreground-muted hover:text-foreground hover:bg-surface-hover rounded transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4">
+              <SessionHistory
+                onLoadSession={(id) => {
+                  setHistoryOpen(false);
+                  loadPastSession(id, getToken);
+                  setPhase('completed');
+                }}
+              />
             </div>
           </div>
         </div>

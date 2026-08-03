@@ -200,11 +200,13 @@ function agentsToZones(
 
     const output = agent.output;
     let severity: ZoneAnalysis['severity'] = 'safe';
-    const safetyLevel = output.safetyLevel as string | undefined;
+    const safetyLevel = (output.safetyLevel as string | undefined)?.toUpperCase();
     const alerts = (output.alerts as string[]) ?? [];
-    if (safetyLevel === 'CRITICAL' || alerts.some((a: string) => a.includes('CRITICAL'))) {
+    if (safetyLevel === 'CRITICAL' || alerts.some((a: string) => a.toUpperCase().includes('CRITICAL'))) {
       severity = 'critical';
-    } else if (safetyLevel === 'WARNING' || alerts.length > 0) {
+    } else if (safetyLevel === 'DANGER' || alerts.some((a: string) => a.toUpperCase().includes('DANGER'))) {
+      severity = 'danger';
+    } else if (safetyLevel === 'CAUTION' || safetyLevel === 'WARNING' || alerts.length > 0) {
       severity = 'caution';
     }
 
@@ -215,13 +217,17 @@ function agentsToZones(
     if (output.feedback) findings.push(output.feedback as string);
     if (findings.length === 0) findings.push('Analysis complete');
 
+    // Server returns confidence as 0.0–1.0 float; if >1 treat as percentage
+    const rawConf = (output.confidence as number) ?? 0.85;
+    const confidence = rawConf > 1 ? rawConf / 100 : rawConf;
+
     return {
       zoneId: m.zoneId,
       zoneName: m.zoneName,
       agentType: m.agentType,
       findings,
       severity,
-      confidence: ((output.confidence as number) ?? 75) / 100,
+      confidence,
       processingTimeMs: agent.inferenceMs,
     };
   });
@@ -284,8 +290,8 @@ export function useAnalysisEngine() {
       let arbiter: ArbiterVerdict;
 
       try {
-        // Call the inference server (use mock endpoint for development, no GPU needed)
-        const response = await fetch(`${API.inferenceUrl}/api/analyze-frame-mock`, {
+        // Call the real inference server endpoint
+        const response = await fetch(`${API.inferenceUrl}/api/analyze-frame`, {
           method: 'POST',
           headers: apiHeaders(),
           body: JSON.stringify({

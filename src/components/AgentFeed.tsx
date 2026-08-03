@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 import { Eye, Shield, Brain, GraduationCap, Gavel } from 'lucide-react';
 import type { ZoneAnalysis, ArbiterVerdict as ArbiterVerdictType } from '../hooks/useAnalysisEngine';
 
@@ -20,31 +20,12 @@ const agentConfig: Record<string, { icon: typeof Eye; color: string; border: str
   education: { icon: GraduationCap, color: 'text-foreground', border: 'border-l-foreground-muted' },
 };
 
-function severityColor(severity: string): string {
-  switch (severity) {
-    case 'safe': return 'text-success';
-    case 'caution': return 'text-warning';
-    case 'danger': return 'text-warning';
-    case 'critical': return 'text-critical';
-    default: return 'text-foreground-muted';
-  }
-}
-
 function severityBadge(severity: string): string {
   switch (severity) {
     case 'safe': return 'bg-success/10 text-success border-success/20';
     case 'caution': case 'danger': return 'bg-warning/10 text-warning border-warning/20';
     case 'critical': return 'bg-critical/10 text-critical border-critical/20';
     default: return 'bg-foreground-muted/10 text-foreground-muted border-foreground-muted/20';
-  }
-}
-
-function verdictColor(verdict: string): string {
-  switch (verdict) {
-    case 'SAFE': return 'text-success';
-    case 'WARNING': return 'text-warning';
-    case 'CRITICAL': return 'text-critical';
-    default: return 'text-foreground-muted';
   }
 }
 
@@ -124,5 +105,3 @@ export default function AgentFeed({ messages }: Props) {
     </div>
   );
 }
-
-export type { AgentMessage };

@@ -1,24 +1,65 @@
 """Database layer for the MediCast inference server.
 
-Uses asyncpg for connection pooling and provides CRUD operations
-for sessions, frame analyses, reports, and black-box audit entries.
+Uses asyncpg for connection pooling when PostgreSQL (DATABASE_URL) is set,
+and provides a persistent file-backed JSON store fallback when PostgreSQL is not configured.
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 from typing import Any, Optional
 
+import importlib
+
 try:
-    import asyncpg
+    asyncpg: Any = importlib.import_module("asyncpg")
 except ImportError:
-    asyncpg = None  # type: ignore
+    asyncpg = None
 
 
-# ─── Connection Pool ─────────────────────────────────────────────────────────
+# ─── Connection Pool & Fallback Storage ──────────────────────────────────────
 
 _pool: Optional[asyncpg.Pool] = None
+
+# Disk-backed JSON storage path for local/edge operation when Postgres is absent
+_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
+_HISTORY_FILE = os.path.join(_DATA_DIR, "medicast_history.json")
+
+_local_data: dict[str, Any] = {
+    "users": {},
+    "sessions": {},
+    "frame_analyses": {},
+    "black_boxes": {},
+    "clinical_reports": {},
+}
+
+
+def _ensure_local_loaded() -> None:
+    """Load persistent history from JSON file if available."""
+    global _local_data
+    os.makedirs(_DATA_DIR, exist_ok=True)
+    if os.path.exists(_HISTORY_FILE):
+        try:
+            with open(_HISTORY_FILE, "r", encoding="utf-8") as f:
+                _local_data = json.load(f)
+        except Exception:
+            pass
+
+
+def _save_local_data() -> None:
+    """Save persistent history to JSON file."""
+    os.makedirs(_DATA_DIR, exist_ok=True)
+    try:
+        with open(_HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(_local_data, f, indent=2)
+    except Exception as e:
+        print(f"[DB Local Store] Failed to save history: {e}")
+
+
+# Initialize local data on module import
+_ensure_local_loaded()
 
 
 async def get_db_pool() -> Optional[asyncpg.Pool]:
@@ -117,16 +158,17 @@ CREATE INDEX IF NOT EXISTS idx_black_boxes_session ON black_boxes(session_id);
 
 
 async def initialize_database() -> None:
-    """Create database tables if they don't exist."""
+    """Create database tables if PostgreSQL is used."""
     pool = await get_db_pool()
     if pool is None:
-        return  # No database configured — safe to proceed
+        _ensure_local_loaded()
+        return
 
     try:
         async with pool.acquire() as conn:
             await conn.execute(CREATE_TABLES_SQL)
     except Exception:
-        pass  # Tables may already exist or DB not available
+        pass
 
 
 # ─── User Operations ─────────────────────────────────────────────────────────
@@ -135,7 +177,14 @@ async def create_user(user_id: str, email: str, password_hash: str) -> bool:
     """Create a new user account."""
     pool = await get_db_pool()
     if pool is None:
-        return False
+        _local_data["users"][user_id] = {
+            "id": user_id,
+            "email": email,
+            "password_hash": password_hash,
+            "created_at": datetime.datetime.utcnow().isoformat(),
+        }
+        _save_local_data()
+        return True
 
     async with pool.acquire() as conn:
         try:
@@ -152,6 +201,13 @@ async def get_user_by_email(email: str) -> Optional[dict[str, Any]]:
     """Get a user by email address."""
     pool = await get_db_pool()
     if pool is None:
+        for u in _local_data["users"].values():
+            if u["email"] == email:
+                return {
+                    "id": u["id"],
+                    "email": u["email"],
+                    "password_hash": u["password_hash"],
+                }
         return None
 
     async with pool.acquire() as conn:
@@ -173,6 +229,9 @@ async def get_user_by_id(user_id: str) -> Optional[dict[str, Any]]:
     """Get a user by ID."""
     pool = await get_db_pool()
     if pool is None:
+        u = _local_data["users"].get(user_id)
+        if u:
+            return {"id": u["id"], "email": u["email"]}
         return None
 
     async with pool.acquire() as conn:
@@ -195,28 +254,47 @@ async def create_session(
     session_id: str,
     procedure_type: str,
     video_url: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a new analysis session."""
+    now_iso = datetime.datetime.utcnow().isoformat()
     pool = await get_db_pool()
+
     if pool is None:
+        session_obj = {
+            "id": session_id,
+            "procedure_type": procedure_type,
+            "video_url": video_url,
+            "status": "created",
+            "user_id": user_id,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        _local_data["sessions"][session_id] = session_obj
+        if session_id not in _local_data["frame_analyses"]:
+            _local_data["frame_analyses"][session_id] = []
+        _save_local_data()
+
         return {
             "id": session_id,
             "procedureType": procedure_type,
+            "videoUrl": video_url,
             "status": "created",
-            "createdAt": __import__("datetime").datetime.utcnow().isoformat(),
+            "createdAt": now_iso,
         }
 
     async with pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO sessions (id, procedure_type, video_url, status) VALUES ($1, $2, $3, 'created')",
-            session_id, procedure_type, video_url,
+            "INSERT INTO sessions (id, procedure_type, video_url, status, user_id) VALUES ($1, $2, $3, 'created', $4) ON CONFLICT (id) DO NOTHING",
+            session_id, procedure_type, video_url, user_id,
         )
 
     return {
         "id": session_id,
         "procedureType": procedure_type,
+        "videoUrl": video_url,
         "status": "created",
-        "createdAt": __import__("datetime").datetime.utcnow().isoformat(),
+        "createdAt": now_iso,
     }
 
 
@@ -224,7 +302,16 @@ async def get_session(session_id: str) -> Optional[dict[str, Any]]:
     """Get session details by ID."""
     pool = await get_db_pool()
     if pool is None:
-        return None
+        s = _local_data["sessions"].get(session_id)
+        if not s:
+            return None
+        return {
+            "id": s["id"],
+            "procedureType": s["procedure_type"],
+            "videoUrl": s.get("video_url"),
+            "status": s["status"],
+            "createdAt": s["created_at"],
+        }
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -245,9 +332,17 @@ async def get_session(session_id: str) -> Optional[dict[str, Any]]:
 
 async def update_session_status(session_id: str, status: str) -> bool:
     """Update session status (created, analyzing, completed, failed)."""
+    now_iso = datetime.datetime.utcnow().isoformat()
     pool = await get_db_pool()
+
     if pool is None:
-        return False
+        s = _local_data["sessions"].get(session_id)
+        if not s:
+            return False
+        s["status"] = status
+        s["updated_at"] = now_iso
+        _save_local_data()
+        return True
 
     async with pool.acquire() as conn:
         result = await conn.execute(
@@ -264,7 +359,37 @@ async def list_sessions(
     """List sessions, optionally filtered by user_id. Ordered by created_at DESC."""
     pool = await get_db_pool()
     if pool is None:
-        return []
+        all_sessions = list(_local_data["sessions"].values())
+        if user_id:
+            all_sessions = [s for s in all_sessions if s.get("user_id") == user_id]
+
+        all_sessions.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        all_sessions = all_sessions[:limit]
+
+        results = []
+        for s in all_sessions:
+            s_id = s["id"]
+            analyses = _local_data["frame_analyses"].get(s_id, [])
+            frame_count = len(analyses)
+            escalation_count = sum(1 for a in analyses if a.get("escalation_level") and a["escalation_level"] != "NONE")
+            quality_scores = [
+                a["arbiter_verdict"]["qualityScore"]
+                for a in analyses
+                if "arbiter_verdict" in a and a["arbiter_verdict"].get("qualityScore") is not None
+            ]
+            avg_quality = round(sum(quality_scores) / len(quality_scores), 1) if quality_scores else 0
+
+            results.append({
+                "id": s_id,
+                "procedureType": s.get("procedure_type", "General Surgery"),
+                "status": s.get("status", "completed"),
+                "videoUrl": s.get("video_url"),
+                "createdAt": s.get("created_at", datetime.datetime.utcnow().isoformat()),
+                "frameCount": frame_count,
+                "escalationCount": escalation_count,
+                "avgQuality": avg_quality,
+            })
+        return results
 
     async with pool.acquire() as conn:
         if user_id:
@@ -295,7 +420,6 @@ async def list_sessions(
 
         results = []
         for row in rows:
-            # Calculate average quality score from frame analyses
             quality_scores = []
             if row["frame_count"] and row["frame_count"] > 0:
                 fa_rows = await conn.fetch(
@@ -324,9 +448,16 @@ async def list_sessions(
 
 
 async def delete_session(session_id: str) -> bool:
-    """Delete a session and all associated data (CASCADE)."""
+    """Delete a session and all associated data."""
     pool = await get_db_pool()
     if pool is None:
+        if session_id in _local_data["sessions"]:
+            del _local_data["sessions"][session_id]
+            _local_data["frame_analyses"].pop(session_id, None)
+            _local_data["black_boxes"].pop(session_id, None)
+            _local_data["clinical_reports"].pop(session_id, None)
+            _save_local_data()
+            return True
         return False
 
     async with pool.acquire() as conn:
@@ -350,8 +481,34 @@ async def insert_frame_analysis(
 ) -> bool:
     """Insert a frame analysis record."""
     pool = await get_db_pool()
+    now_iso = datetime.datetime.utcnow().isoformat()
+
     if pool is None:
-        return False
+        if session_id not in _local_data["sessions"]:
+            _local_data["sessions"][session_id] = {
+                "id": session_id,
+                "procedure_type": "General Surgery",
+                "video_url": None,
+                "status": "analyzing",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+
+        if session_id not in _local_data["frame_analyses"]:
+            _local_data["frame_analyses"][session_id] = []
+
+        _local_data["frame_analyses"][session_id].append({
+            "id": analysis_id,
+            "session_id": session_id,
+            "frame_index": frame_index,
+            "timestamp_sec": timestamp_sec,
+            "agent_results": agent_results,
+            "arbiter_verdict": arbiter_verdict,
+            "escalation_level": escalation_level,
+            "created_at": now_iso,
+        })
+        _save_local_data()
+        return True
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -375,7 +532,21 @@ async def get_frame_analyses(session_id: str) -> list[dict[str, Any]]:
     """Get all frame analyses for a session."""
     pool = await get_db_pool()
     if pool is None:
-        return []
+        analyses = _local_data["frame_analyses"].get(session_id, [])
+        analyses_sorted = sorted(analyses, key=lambda x: x.get("frame_index", 0))
+        return [
+            {
+                "id": a["id"],
+                "sessionId": a["session_id"],
+                "frameIndex": a["frame_index"],
+                "timestampSec": a["timestamp_sec"],
+                "agentResults": a["agent_results"],
+                "arbiterVerdict": a["arbiter_verdict"],
+                "escalationLevel": a["escalation_level"],
+                "createdAt": a.get("created_at", datetime.datetime.utcnow().isoformat()),
+            }
+            for a in analyses_sorted
+        ]
 
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -407,8 +578,20 @@ async def insert_black_box_entry(
 ) -> bool:
     """Insert a black-box integrity hash entry."""
     pool = await get_db_pool()
+    now_iso = datetime.datetime.utcnow().isoformat()
+
     if pool is None:
-        return False
+        if session_id not in _local_data["black_boxes"]:
+            _local_data["black_boxes"][session_id] = []
+        _local_data["black_boxes"][session_id].append({
+            "id": entry_id,
+            "session_id": session_id,
+            "frame_index": frame_index,
+            "hash": hash_value,
+            "created_at": now_iso,
+        })
+        _save_local_data()
+        return True
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -422,7 +605,17 @@ async def get_black_box_entries(session_id: str) -> list[dict[str, Any]]:
     """Get all black-box entries for a session."""
     pool = await get_db_pool()
     if pool is None:
-        return []
+        entries = _local_data["black_boxes"].get(session_id, [])
+        return [
+            {
+                "id": e["id"],
+                "sessionId": e["session_id"],
+                "frameIndex": e["frame_index"],
+                "hash": e["hash"],
+                "createdAt": e.get("created_at", datetime.datetime.utcnow().isoformat()),
+            }
+            for e in sorted(entries, key=lambda x: x.get("frame_index", 0))
+        ]
 
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -450,8 +643,17 @@ async def save_clinical_report(
 ) -> bool:
     """Save a compiled clinical report."""
     pool = await get_db_pool()
+    now_iso = datetime.datetime.utcnow().isoformat()
+
     if pool is None:
-        return False
+        _local_data["clinical_reports"][session_id] = {
+            "id": report_id,
+            "session_id": session_id,
+            "report_data": report_data,
+            "generated_at": now_iso,
+        }
+        _save_local_data()
+        return True
 
     async with pool.acquire() as conn:
         await conn.execute(
@@ -465,7 +667,15 @@ async def get_clinical_report(session_id: str) -> Optional[dict[str, Any]]:
     """Get the clinical report for a session."""
     pool = await get_db_pool()
     if pool is None:
-        return None
+        r = _local_data["clinical_reports"].get(session_id)
+        if not r:
+            return None
+        return {
+            "id": r["id"],
+            "sessionId": r["session_id"],
+            "reportData": r["report_data"],
+            "generatedAt": r.get("generated_at", datetime.datetime.utcnow().isoformat()),
+        }
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow(

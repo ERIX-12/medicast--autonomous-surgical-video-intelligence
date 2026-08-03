@@ -37,6 +37,9 @@ class FrameAnalysisRequest(BaseModel):
 
 class SessionCreate(BaseModel):
     """Request to create a new analysis session."""
+    id: Optional[str] = Field(
+        None, description="Optional custom session UUID"
+    )
     procedureType: str = Field(
         ..., description="Name of the procedure (e.g. 'Laparoscopic Cholecystectomy')"
     )

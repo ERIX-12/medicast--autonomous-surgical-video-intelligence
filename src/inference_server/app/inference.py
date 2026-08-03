@@ -20,52 +20,11 @@ from typing import Any, Optional
 from . import agents as agent_prompts
 
 
-# ─── Mock Data ───────────────────────────────────────────────────────────────
+# ─── Procedure-Aware Mock Data ───────────────────────────────────────────────
 
-_MOCK_FINDINGS: dict[str, list[str]] = {
-    "ana": [
-        "Gallbladder fundus and body clearly visible in surgical field",
-        "Cystic duct identified entering gallbladder infundibulum",
-        "Calot's triangle being dissected — cystic artery visualized",
-        "CBD identified posterior to duodenum — no signs of injury",
-        "Liver edge and gallbladder fossa visualized — normal appearance",
-        "Anatomical landmarks well-identified and within normal limits",
-        "Critical structures in safe zone — adequate distance from dissection",
-    ],
-    "sen": [
-        "Dissection plane maintained within safe boundaries",
-        "No thermal spread to adjacent structures detected",
-        "Hemostasis adequate — no active bleeding identified",
-        "Instrument trajectory safe, no risk of critical structure injury",
-        "Field visibility clear — no smoke, fog, or blood obstruction",
-        "Tissue handling appropriate — no traumatic grasping visible",
-        "Clip positioning appears secure with clear visual confirmation",
-    ],
-    "nav": [
-        "Current phase consistent with procedural timeline",
-        "Key landmark exposed successfully for this stage",
-        "Dissection progressing at expected pace",
-        "Transition between phases appears smooth and appropriate",
-        "Instruments appropriate for current surgical step",
-        "Phase timing within expected range for this procedure",
-    ],
-    "edu": [
-        "Good tissue handling technique observed",
-        "Instrument selection appropriate for current procedural step",
-        "Dissection plane maintained in correct anatomical layer",
-        "Team coordination and field management effective",
-        "Excellent visualization and camera control",
-        "Appropriate use of energy device with safe activation technique",
-    ],
-}
-
-_MOCK_RISK_ZONES: dict[str, list[str]] = [
-    "Calot's Triangle — dissection in progress, CBD at risk",
-    "Cystic Artery — pulse visible, maintain distance",
-    "CBD identified — safe distance maintained",
-    "Liver Bed — dissection plane evident, no deep penetration",
-    "No high-risk zones identified in current field",
-]
+def _get_procedure_ctx(procedure_id: int) -> dict[str, Any]:
+    """Get the procedure context from the knowledge base."""
+    return agent_prompts.get_procedure_context(procedure_id)
 
 
 def _weighted_severity() -> str:
@@ -80,59 +39,132 @@ def _weighted_severity() -> str:
     return "CRITICAL"
 
 
-def _mock_agent_output(agent_id: str, procedure_name: str) -> dict[str, Any]:
-    """Generate a realistic mock output for a single agent."""
-    findings = _MOCK_FINDINGS.get(agent_id, _MOCK_FINDINGS["ana"])
-    num_findings = random.randint(2, 4)
-    selected = random.sample(findings, min(num_findings, len(findings)))
+def _extract_structure_names(anatomy_list: list[str]) -> list[str]:
+    """Extract clean structure names from the knowledge base entries like 'Cystic Duct — must be clipped'."""
+    return [a.split("—")[0].split("–")[0].strip() for a in anatomy_list if a]
+
+
+def _mock_agent_output(agent_id: str, procedure_name: str, procedure_id: int = 1) -> dict[str, Any]:
+    """Generate a realistic mock output for a single agent, procedure-aware.
+
+    Uses the PROCEDURE_CONTEXT knowledge base so findings reference the
+    correct anatomy, complications, and surgical steps for the selected procedure.
+    """
+    ctx = _get_procedure_ctx(procedure_id)
     severity = _weighted_severity()
     confidence = 0.70 + (random.random() * 0.28)  # 0.70-0.98
 
+    proc_anatomy = _extract_structure_names(ctx.get("criticalAnatomy", []))
+    proc_steps = ctx.get("steps", [])
+    proc_complications = ctx.get("complications", [])
+
     base: dict[str, Any] = {
-        "findings": selected,
         "confidence": round(confidence, 2),
         "safetyLevel": severity,
         "alerts": [],
     }
 
-    # Add severity-specific alerts
+    # Add severity-specific alerts (procedure-aware)
     if severity == "CRITICAL":
+        complication = random.choice(proc_complications) if proc_complications else "Potential critical finding"
         base["alerts"] = [
-            "POTENTIAL CRITICAL FINDING — verify immediately",
-            "Structure at risk — reassess dissection plane",
+            f"CRITICAL: {complication} — verify immediately",
+            f"Structure at risk during {procedure_name} — reassess dissection plane",
         ]
     elif severity == "DANGER":
-        base["alerts"] = ["Significant concern detected — proceed with caution"]
+        complication = random.choice(proc_complications) if proc_complications else "Significant concern"
+        base["alerts"] = [f"DANGER: {complication} — proceed with caution"]
 
-    # Add agent-specific fields
+    # Build agent-specific outputs using real procedure data
     if agent_id == "ana":
-        base["visibleStructures"] = [
-            "Gallbladder (fundus, body)", "Cystic duct", "Cystic artery",
-            "Liver edge", "CBD (partial view)",
-        ][:random.randint(2, 5)]
-        base["riskZones"] = random.sample(
-            _MOCK_RISK_ZONES, min(random.randint(1, 3), len(_MOCK_RISK_ZONES))
-        )
+        visible = proc_anatomy[:random.randint(2, min(5, len(proc_anatomy)))] if proc_anatomy else ["Target structures"]
+        base["visibleStructures"] = visible
+        base["findings"] = [
+            f"{visible[0]} clearly visible in surgical field" if visible else "Structures visible",
+            f"Anatomical landmarks for {procedure_name} well-identified",
+            f"Critical structures {'in safe zone' if severity == 'GOOD' else 'approaching risk zone'}",
+        ][:random.randint(2, 3)]
+        risk_structures = [s for s in proc_anatomy if any(kw in s.upper() for kw in ["CRITICAL", "ARTERY", "NERVE", "DUCT", "VEIN"])]
+        if not risk_structures:
+            risk_structures = proc_anatomy[:2] if proc_anatomy else ["Standard dissection zone"]
+        base["riskZones"] = [
+            f"{s} — {'safe distance maintained' if severity in ('GOOD', 'CAUTION') else 'proximity alert'}"
+            for s in risk_structures[:random.randint(1, min(3, len(risk_structures)))]
+        ]
+
     elif agent_id == "sen":
-        base["riskScore"] = random.randint(0, 100) if severity == "GOOD" else random.randint(30, 95)
+        base["findings"] = [
+            f"Dissection plane maintained {'within safe boundaries' if severity == 'GOOD' else 'near critical zone'}",
+            f"Hemostasis {'adequate' if severity in ('GOOD', 'CAUTION') else 'concerns detected'} — {'no' if severity == 'GOOD' else 'possible'} active bleeding",
+            f"Instrument trajectory {'safe' if severity in ('GOOD', 'CAUTION') else 'needs adjustment'} relative to {proc_anatomy[0] if proc_anatomy else 'critical structures'}",
+        ][:random.randint(2, 3)]
+        base["riskScore"] = (
+            random.randint(5, 25) if severity == "GOOD"
+            else random.randint(25, 50) if severity == "CAUTION"
+            else random.randint(50, 75) if severity == "DANGER"
+            else random.randint(75, 95)
+        )
+
     elif agent_id == "nav":
-        base["currentPhase"] = "Dissection of Calot's Triangle"
-        base["phaseNumber"] = 4
+        step_idx = random.randint(0, max(0, len(proc_steps) - 1))
+        current_step = proc_steps[step_idx] if proc_steps else "Standard surgical step"
+        base["currentPhase"] = current_step
+        base["phaseNumber"] = step_idx + 1
         base["phaseProgress"] = random.choice(["EARLY", "MID", "LATE"])
+        base["findings"] = [
+            f"Current phase: {current_step}",
+            f"{'Progression' if severity in ('GOOD', 'CAUTION') else 'Delay'} consistent with procedural timeline for {procedure_name}",
+            f"Instruments appropriate for {current_step}",
+        ][:random.randint(2, 3)]
+
     elif agent_id == "edu":
-        base["qualityScore"] = random.randint(60, 98)
-        base["techniqueRating"] = random.choice(["EXCELLENT", "GOOD", "FAIR"])
-        base["teachingPoints"] = [
-            "Maintain Critical View of Safety before clipping any structures",
-            "Keep the dissection plane close to the gallbladder wall to avoid CBD injury",
+        step_idx = random.randint(0, max(0, len(proc_steps) - 1))
+        current_step = proc_steps[step_idx] if proc_steps else "Current step"
+        base["qualityScore"] = (
+            random.randint(80, 98) if severity == "GOOD"
+            else random.randint(60, 80) if severity == "CAUTION"
+            else random.randint(40, 60) if severity == "DANGER"
+            else random.randint(15, 40)
+        )
+        base["techniqueRating"] = (
+            random.choice(["EXCELLENT", "GOOD"]) if severity == "GOOD"
+            else "FAIR" if severity in ("CAUTION", "DANGER")
+            else "POOR"
+        )
+        base["feedback"] = (
+            f"{'Good' if severity in ('GOOD', 'CAUTION') else 'Suboptimal'} technique during {current_step}. "
+            f"{'Tissue handling is gentle and appropriate.' if severity == 'GOOD' else 'Room for improvement in instrument positioning.'}"
+        )
+        # Procedure-specific teaching points
+        teaching = []
+        if proc_complications:
+            teaching.append(f"Key risk: {proc_complications[0].split('—')[0].strip()} — stay vigilant during {current_step}")
+        if len(proc_anatomy) >= 2:
+            teaching.append(f"Ensure {proc_anatomy[0]} and {proc_anatomy[1]} are clearly identified before proceeding")
+        if not teaching:
+            teaching = [f"Maintain careful dissection technique during {procedure_name}"]
+        base["teachingPoints"] = teaching[:2]
+        base["findings"] = [
+            f"Technique rating: {base['techniqueRating']} for {current_step}",
+            base["feedback"],
         ]
 
     return base
 
 
-def _mock_arbiter(agent_results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Generate a mock Arbiter verdict from agent outputs."""
-    # Check for critical/danger conditions
+def _mock_arbiter(agent_results: list[dict[str, Any]], procedure_id: int = 1) -> dict[str, Any]:
+    """Generate a mock Arbiter verdict from agent outputs, procedure-aware.
+
+    Cross-references the PROCEDURE_CONTEXT knowledge base for realistic
+    anatomy, phases, and complication references.
+    """
+    ctx = _get_procedure_ctx(procedure_id)
+    proc_name = ctx.get("name", "Surgical Procedure")
+    proc_anatomy = _extract_structure_names(ctx.get("criticalAnatomy", []))
+    proc_steps = ctx.get("steps", [])
+    proc_complications = ctx.get("complications", [])
+
+    # Check for critical/danger conditions across all agents
     has_critical = any(
         a.get("output", {}).get("safetyLevel") == "CRITICAL"
         for a in agent_results
@@ -146,67 +178,78 @@ def _mock_arbiter(agent_results: list[dict[str, Any]]) -> dict[str, Any]:
         for a in agent_results
     )
 
+    # Extract the phase from the nav agent if available
+    nav_output = next((a.get("output", {}) for a in agent_results if a.get("agentId") == "nav"), {})
+    detected_phase = nav_output.get("currentPhase", proc_steps[0] if proc_steps else "Standard progression")
+
+    # Build anatomy confirmed string from the ana agent
+    ana_output = next((a.get("output", {}) for a in agent_results if a.get("agentId") == "ana"), {})
+    confirmed_structures = ana_output.get("visibleStructures", proc_anatomy[:3])
+    anatomy_confirmed = ", ".join(confirmed_structures) if isinstance(confirmed_structures, list) else str(confirmed_structures)
+
     if has_critical:
+        complication = random.choice(proc_complications) if proc_complications else "Critical safety issue"
         return {
             "verdict": "CRITICAL",
-            "summary": "POTENTIAL BILE DUCT INJURY RISK — immediate verification required.",
+            "summary": f"CRITICAL SAFETY ALERT during {proc_name} — {complication.split('—')[0].strip()} risk — immediate verification required.",
             "keyFindings": [
-                "Critical safety issue detected by Safety Monitor",
-                "Potential structure at risk — verify anatomy immediately",
+                f"Critical safety issue detected by Safety Monitor during {detected_phase}",
+                f"Potential {complication.split('—')[0].strip()} — verify anatomy immediately",
+                f"Agent consensus: CRITICAL concern at {', '.join(proc_anatomy[:2]) if proc_anatomy else 'dissection zone'}",
             ],
-            "anatomyConfirmed": "CBD NOT definitively identified",
-            "currentPhase": "Dissection of Calot's Triangle",
+            "anatomyConfirmed": anatomy_confirmed,
+            "currentPhase": detected_phase,
             "escalationLevel": "CRITICAL",
-            "escalationReason": "Possible CBD misidentification — STOP and reassess",
-            "teachingPoint": "When in doubt, convert to open. The safest surgeon knows when to stop.",
-            "qualityScore": 25.0,
+            "escalationReason": f"Possible {complication.split('—')[0].strip()} — STOP and reassess",
+            "teachingPoint": f"During {proc_name}: when anatomy is unclear, stop and reassess before proceeding.",
+            "qualityScore": float(random.randint(15, 30)),
         }
     elif has_danger:
+        complication = random.choice(proc_complications) if proc_complications else "Safety concern"
         return {
             "verdict": "WARNING",
-            "summary": "Approaching critical structure zone. Proceed with caution.",
+            "summary": f"Approaching critical structure zone during {proc_name}. Proceed with caution.",
             "keyFindings": [
-                "Proximity to critical structure noted",
-                "Anatomy partially obscured by inflammation",
+                f"Proximity to {proc_anatomy[0] if proc_anatomy else 'critical structure'} noted",
+                f"Anatomy {'partially obscured' if random.random() < 0.5 else 'distorted'} — requires careful verification",
             ],
-            "anatomyConfirmed": "Gallbladder, cystic duct partially visualized",
-            "currentPhase": "Dissection of Calot's Triangle",
+            "anatomyConfirmed": anatomy_confirmed,
+            "currentPhase": detected_phase,
             "escalationLevel": "WARNING",
-            "escalationReason": "Critical structure proximity — verify anatomy before proceeding",
-            "teachingPoint": "Consider intraoperative cholangiogram if anatomy unclear",
-            "qualityScore": 62.0,
+            "escalationReason": f"Critical structure proximity during {detected_phase} — verify anatomy before proceeding",
+            "teachingPoint": f"During {proc_name}: {complication.split('—')[0].strip()} is a known risk — maintain vigilance.",
+            "qualityScore": float(random.randint(55, 68)),
         }
     else:
-        # Mostly safe, occasional caution
         is_caution = has_caution and random.random() < 0.3
         if is_caution:
             return {
                 "verdict": "WARNING",
-                "summary": "Minor concerns noted. Continue with standard caution.",
+                "summary": f"Minor concerns noted during {proc_name}. Continue with standard caution.",
                 "keyFindings": [
-                    "Mild inflammation noted",
-                    "Visibility adequate but suboptimal",
+                    "Mild tissue changes noted — non-critical",
+                    f"Visibility adequate but suboptimal during {detected_phase}",
                 ],
-                "anatomyConfirmed": "Gallbladder, cystic duct, CBD, liver edge",
-                "currentPhase": "Dissection of Calot's Triangle",
+                "anatomyConfirmed": anatomy_confirmed,
+                "currentPhase": detected_phase,
                 "escalationLevel": "NONE",
                 "escalationReason": "",
-                "teachingPoint": "Patience in dissecting Calot's triangle prevents bile duct injuries.",
-                "qualityScore": 72.0,
+                "teachingPoint": f"Patience during {detected_phase} of {proc_name} prevents complications.",
+                "qualityScore": float(random.randint(68, 78)),
             }
         return {
             "verdict": "SAFE",
-            "summary": "All structures within normal limits. Dissection proceeding cleanly.",
+            "summary": f"All structures within normal limits during {proc_name}. {detected_phase} proceeding cleanly.",
             "keyFindings": [
-                "Clear anatomical visualization",
-                "No safety concerns identified",
+                f"Clear anatomical visualization — {anatomy_confirmed}",
+                "No safety concerns identified across all agents",
             ],
-            "anatomyConfirmed": "Gallbladder, cystic duct, CBD, liver edge",
-            "currentPhase": "Dissection of Calot's Triangle",
+            "anatomyConfirmed": anatomy_confirmed,
+            "currentPhase": detected_phase,
             "escalationLevel": "NONE",
             "escalationReason": "",
-            "teachingPoint": "Maintain Critical View of Safety before clipping any structures.",
-            "qualityScore": 88.0,
+            "teachingPoint": f"Maintain systematic identification of {proc_anatomy[0] if proc_anatomy else 'critical structures'} throughout {proc_name}.",
+            "qualityScore": float(random.randint(82, 96)),
         }
 
 
@@ -281,17 +324,8 @@ class InferenceEngine:
         processed = []
         for i, result in enumerate(results):
             if isinstance(result, Exception):
-                # Fall back to mock data on error
-                agent = AGENT_MAP[i]
-                start = time.monotonic()
-                output = _mock_agent_output(agent["agentId"], procedure_name)
-                elapsed = int((time.monotonic() - start) * 1000)
-                processed.append({
-                    "agentId": agent["agentId"],
-                    "agentName": agent["agentName"],
-                    "output": output,
-                    "inferenceMs": elapsed,
-                })
+                # Propagate the error — don't silently fall back to mock data
+                raise result
             else:
                 processed.append(result)
 
@@ -338,11 +372,13 @@ class InferenceEngine:
                 verdict = await self._call_llm_text(arbiter_prompt, context)
                 verdict["qualityScore"] = float(verdict.get("qualityScore", 75))
                 return verdict
-            except Exception:
-                pass  # Fall through to mock
+            except Exception as e:
+                # Log the error but proceed with procedure-aware mock
+                import logging
+                logging.getLogger("medicast").warning(f"Arbiter LLM call failed ({e}), using procedure-aware mock")
 
-        # Mock arbiter
-        return _mock_arbiter(agent_results)
+        # Procedure-aware mock arbiter
+        return _mock_arbiter(agent_results, procedure_id)
 
     async def debrief_chat(
         self,
@@ -775,7 +811,7 @@ class InferenceEngine:
         for agent in AGENT_MAP:
             start = time.monotonic()
             await asyncio.sleep(0.05 + random.random() * 0.1)  # Simulate processing delay
-            output = _mock_agent_output(agent["agentId"], procedure_name)
+            output = _mock_agent_output(agent["agentId"], procedure_name, procedure_id)
             elapsed = int((time.monotonic() - start) * 1000)
 
             results.append({
@@ -790,10 +826,11 @@ class InferenceEngine:
     async def mock_arbiter(
         self,
         agent_results: list[dict[str, Any]],
+        procedure_id: int = 1,
     ) -> dict[str, Any]:
         """Generate a mock Arbiter verdict with realistic variation."""
         await asyncio.sleep(0.02)  # Simulate minimal processing
-        return _mock_arbiter(agent_results)
+        return _mock_arbiter(agent_results, procedure_id)
 
     # ── Private Helpers ──────────────────────────────────────────────────────
 
@@ -833,12 +870,15 @@ class InferenceEngine:
 
             try:
                 output = await self._call_llm_vision(system_prompt, frame)
-            except Exception:
-                output = _mock_agent_output(agent_id, procedure_name)
+            except Exception as e:
+                # Log but fall back to procedure-aware mock data
+                import logging
+                logging.getLogger("medicast").warning(f"Agent {agent_id} LLM call failed ({e}), using procedure-aware mock")
+                output = _mock_agent_output(agent_id, procedure_name, procedure_id)
         else:
-            # Mock mode
+            # Mock mode — procedure-aware
             await asyncio.sleep(0.05 + random.random() * 0.08)
-            output = _mock_agent_output(agent_id, procedure_name)
+            output = _mock_agent_output(agent_id, procedure_name, procedure_id)
 
         elapsed = int((time.monotonic() - start) * 1000)
         return {

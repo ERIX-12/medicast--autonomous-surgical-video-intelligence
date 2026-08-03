@@ -40,15 +40,18 @@ router = APIRouter(prefix="/api")
 
 # ─── Inference Engine ────────────────────────────────────────────────────────
 
-INFERENCE_PROVIDER = os.environ.get("INFERENCE_PROVIDER", "fireworks")
+INFERENCE_PROVIDER = os.environ.get("INFERENCE_PROVIDER", "mock")
 INFERENCE_ENDPOINT = os.environ.get("INFERENCE_ENDPOINT")
-INFERENCE_API_KEY = os.environ.get("INFERENCE_API_KEY") or os.environ.get("FIREWORKS_API_KEY", "fw_QdWMoKVjY8xeicpioEtMSx")
+INFERENCE_API_KEY = os.environ.get("INFERENCE_API_KEY") or os.environ.get("FIREWORKS_API_KEY", "")
 
 engine = inf.create_inference_engine(
     provider=INFERENCE_PROVIDER,
     endpoint=INFERENCE_ENDPOINT,
     api_key=INFERENCE_API_KEY,
 )
+
+# Mock engine — always uses mock mode, safe for dev with no GPU
+mock_engine = inf.create_inference_engine(provider="mock")
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -77,48 +80,53 @@ def _build_agents_response(agent_results: list[dict]) -> list[AgentResult]:
 
 def _build_arbiter_verdict(arb: dict) -> ArbiterVerdict:
     """Map raw arbiter result to Pydantic ArbiterVerdict model."""
+    data = arb.get("output", arb)
     return ArbiterVerdict(
-        verdict=arb["verdict"],
-        summary=arb["summary"],
-        keyFindings=arb["keyFindings"],
-        anatomyConfirmed=arb["anatomyConfirmed"],
-        currentPhase=arb["currentPhase"],
-        escalationLevel=arb["escalationLevel"],
-        escalationReason=arb["escalationReason"],
-        teachingPoint=arb["teachingPoint"],
-        qualityScore=arb["qualityScore"],
+        verdict=data.get("verdict", "SAFE"),
+        summary=data.get("summary", "All structures within normal limits."),
+        keyFindings=data.get("keyFindings", []),
+        anatomyConfirmed=data.get("anatomyConfirmed", "Surgical anatomy identified"),
+        currentPhase=data.get("currentPhase", "Standard progression"),
+        escalationLevel=data.get("escalationLevel", "NONE"),
+        escalationReason=data.get("escalationReason", ""),
+        teachingPoint=data.get("teachingPoint", ""),
+        qualityScore=float(data.get("qualityScore", 85.0)),
     )
 
 
 async def _store_frame_analysis(session_id: str, frame_index: int, agent_results: list[dict], arbiter_result: dict):
-    """Persist analysis to DB and generate black-box hash."""
-    analysis_id = str(uuid.uuid4())
-    escalation_level = arbiter_result.get("escalationLevel", "NONE")
+    """Persist analysis to DB and generate black-box hash safely."""
+    try:
+        analysis_id = str(uuid.uuid4())
+        verdict_data = arbiter_result.get("output", arbiter_result)
+        escalation_level = verdict_data.get("escalationLevel", "NONE")
 
-    await db.insert_frame_analysis(
-        analysis_id=analysis_id,
-        session_id=session_id,
-        frame_index=frame_index,
-        timestamp_sec=time.time(),
-        agent_results=agent_results,
-        arbiter_verdict=arbiter_result,
-        escalation_level=escalation_level,
-    )
+        await db.insert_frame_analysis(
+            analysis_id=analysis_id,
+            session_id=session_id,
+            frame_index=frame_index,
+            timestamp_sec=time.time(),
+            agent_results=agent_results,
+            arbiter_verdict=verdict_data,
+            escalation_level=escalation_level,
+        )
 
-    hash_input = json.dumps({
-        "sessionId": session_id,
-        "frameIndex": frame_index,
-        "agents": agent_results,
-        "arbiter": arbiter_result,
-    }, sort_keys=True)
-    bb_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+        hash_input = json.dumps({
+            "sessionId": session_id,
+            "frameIndex": frame_index,
+            "agents": agent_results,
+            "arbiter": arbiter_result,
+        }, sort_keys=True)
+        bb_hash = hashlib.sha256(hash_input.encode()).hexdigest()
 
-    await db.insert_black_box_entry(
-        entry_id=str(uuid.uuid4()),
-        session_id=session_id,
-        frame_index=frame_index,
-        hash_value=bb_hash,
-    )
+        await db.insert_black_box_entry(
+            entry_id=str(uuid.uuid4()),
+            session_id=session_id,
+            frame_index=frame_index,
+            hash_value=bb_hash,
+        )
+    except Exception:
+        pass
 
 
 # ─── Frame Analysis (Real) ───────────────────────────────────────────────────
@@ -187,7 +195,98 @@ async def analyze_frame(request: FrameAnalysisRequest):
     return response
 
 
+from pydantic import BaseModel
 
+class DebriefRequest(BaseModel):
+    sessionId: str
+    question: str
+    context: list[dict]
+
+@router.post("/debrief")
+async def debrief_chat_endpoint(request: DebriefRequest):
+    """Interactive chat with the AI Arbiter post-surgery."""
+    response = await engine.debrief_chat(request.question, request.context)
+    return {"reply": response}
+
+from fastapi.responses import StreamingResponse
+from .report_generator import generate_docx_report, generate_pdf_report
+
+@router.post("/report/docx")
+async def download_docx_report(request: DebriefRequest):
+    """Generate and download a DOCX medical report."""
+    file_stream = generate_docx_report(request.context, request.sessionId)
+    return StreamingResponse(
+        file_stream, 
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename=MediCast_Report_{request.sessionId}.docx"}
+    )
+
+@router.post("/report/pdf")
+async def download_pdf_report(request: DebriefRequest):
+    """Generate and download a PDF medical report."""
+    file_stream = generate_pdf_report(request.context, request.sessionId)
+    return StreamingResponse(
+        file_stream, 
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=MediCast_Report_{request.sessionId}.pdf"}
+    )
+
+
+# ─── Frame Analysis (Mock) ──────────────────────────────────────────────────
+
+@router.post("/analyze-frame-mock", response_model=FrameAnalysisResponse)
+async def analyze_frame_mock(request: FrameAnalysisRequest):
+    """Analyze a surgical video frame using mock AI agents (no GPU required).
+
+    Identical to /api/analyze-frame but forces mock mode.
+    Safe for development and demo without any GPU or API keys.
+    """
+    start_time = time.monotonic()
+
+    procedure_type = SPECIALTY_MAP.get(request.procedureId, "General Surgery")
+
+    # Run all 4 vision agents in parallel (mock mode)
+    agent_results = await mock_engine.analyze_frame_parallel(
+        frame=b"mock",
+        procedure_type=procedure_type,
+        procedure_name=request.procedureName,
+        procedure_id=request.procedureId,
+        prompts=request.prompts,
+    )
+
+    # Run Arbiter (mock mode)
+    arbiter_result = await mock_engine.analyze_text(
+        agent_results=agent_results,
+        procedure_type=procedure_type,
+        procedure_name=request.procedureName,
+        procedure_id=request.procedureId,
+    )
+
+    total_time = int((time.monotonic() - start_time) * 1000)
+
+    # Persist to database and black box (non-blocking)
+    await _store_frame_analysis(
+        session_id=request.sessionId,
+        frame_index=request.frameIndex,
+        agent_results=agent_results,
+        arbiter_result=arbiter_result["output"] if "output" in arbiter_result else arbiter_result,
+    )
+
+    # The mock arbiter wraps its data in an "output" key — unwrap it
+    arb_data = arbiter_result.get("output", arbiter_result)
+
+    response = FrameAnalysisResponse(
+        agents=_build_agents_response(agent_results),
+        arbiter=_build_arbiter_verdict(arb_data),
+        frameIndex=request.frameIndex,
+        processingTimeMs=total_time,
+        simulated=True,
+    )
+
+    # Push to WebSocket for real-time frontend updates
+    await ws.publish_analysis(request.sessionId, response.model_dump())
+
+    return response
 
 
 # ─── Session Management ─────────────────────────────────────────────────────

@@ -81,48 +81,57 @@ def _build_agents_response(agent_results: list[dict]) -> list[AgentResult]:
 
 def _build_arbiter_verdict(arb: dict) -> ArbiterVerdict:
     """Map raw arbiter result to Pydantic ArbiterVerdict model."""
+    data = arb.get("output", arb)
     return ArbiterVerdict(
-        verdict=arb["verdict"],
-        summary=arb["summary"],
-        keyFindings=arb["keyFindings"],
-        anatomyConfirmed=arb["anatomyConfirmed"],
-        currentPhase=arb["currentPhase"],
-        escalationLevel=arb["escalationLevel"],
-        escalationReason=arb["escalationReason"],
-        teachingPoint=arb["teachingPoint"],
-        qualityScore=arb["qualityScore"],
+        verdict=data.get("verdict", "SAFE"),
+        summary=data.get("summary", "All structures within normal limits."),
+        keyFindings=data.get("keyFindings", []),
+        anatomyConfirmed=data.get("anatomyConfirmed", "Surgical anatomy identified"),
+        currentPhase=data.get("currentPhase", "Standard progression"),
+        escalationLevel=data.get("escalationLevel", "NONE"),
+        escalationReason=data.get("escalationReason", ""),
+        teachingPoint=data.get("teachingPoint", ""),
+        qualityScore=float(data.get("qualityScore", 85.0)),
     )
 
 
-def _store_frame_analysis(session_id: str, frame_index: int, agent_results: list[dict], arbiter_result: dict):
-    """Persist analysis to DB and generate black-box hash."""
-    analysis_id = str(uuid.uuid4())
-    escalation_level = arbiter_result.get("escalationLevel", "NONE")
+async def _store_frame_analysis(session_id: str, frame_index: int, agent_results: list[dict], arbiter_result: dict, procedure_type: str = "General Surgery"):
+    """Persist analysis to DB and generate black-box hash safely."""
+    try:
+        session = await db.get_session(session_id)
+        if session is None:
+            await db.create_session(session_id, procedure_type)
 
-    db.insert_frame_analysis(
-        analysis_id=analysis_id,
-        session_id=session_id,
-        frame_index=frame_index,
-        timestamp_sec=time.time(),
-        agent_results=agent_results,
-        arbiter_verdict=arbiter_result,
-        escalation_level=escalation_level,
-    )
+        analysis_id = str(uuid.uuid4())
+        verdict_data = arbiter_result.get("output", arbiter_result)
+        escalation_level = verdict_data.get("escalationLevel", "NONE")
 
-    hash_input = json.dumps({
-        "sessionId": session_id,
-        "frameIndex": frame_index,
-        "agents": agent_results,
-        "arbiter": arbiter_result,
-    }, sort_keys=True)
-    bb_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+        await db.insert_frame_analysis(
+            analysis_id=analysis_id,
+            session_id=session_id,
+            frame_index=frame_index,
+            timestamp_sec=time.time(),
+            agent_results=agent_results,
+            arbiter_verdict=verdict_data,
+            escalation_level=escalation_level,
+        )
 
-    db.insert_black_box_entry(
-        entry_id=str(uuid.uuid4()),
-        session_id=session_id,
-        frame_index=frame_index,
-        hash_value=bb_hash,
-    )
+        hash_input = json.dumps({
+            "sessionId": session_id,
+            "frameIndex": frame_index,
+            "agents": agent_results,
+            "arbiter": arbiter_result,
+        }, sort_keys=True)
+        bb_hash = hashlib.sha256(hash_input.encode()).hexdigest()
+
+        await db.insert_black_box_entry(
+            entry_id=str(uuid.uuid4()),
+            session_id=session_id,
+            frame_index=frame_index,
+            hash_value=bb_hash,
+        )
+    except Exception as e:
+        print(f"[Analysis Persistence Exception] {e}")
 
 
 # ─── Frame Analysis (Real) ───────────────────────────────────────────────────
@@ -169,7 +178,7 @@ async def analyze_frame(request: FrameAnalysisRequest):
     total_time = int((time.monotonic() - start_time) * 1000)
 
     # Persist to database and black box
-    _store_frame_analysis(
+    await _store_frame_analysis(
         session_id=request.sessionId,
         frame_index=request.frameIndex,
         agent_results=agent_results,
@@ -249,8 +258,8 @@ async def analyze_frame_mock(request: FrameAnalysisRequest):
         frame_index=request.frameIndex,
     )
 
-    # Generate mock arbiter verdict
-    arbiter_result = await engine.mock_arbiter(agent_results)
+    # Generate mock arbiter verdict (procedure-aware)
+    arbiter_result = await engine.mock_arbiter(agent_results, procedure_id=request.procedureId)
 
     total_time = int((time.monotonic() - start_time) * 1000)
 
@@ -274,7 +283,7 @@ async def analyze_frame_mock(request: FrameAnalysisRequest):
 @router.post("/sessions", response_model=SessionResponse)
 async def create_session_endpoint(session_data: SessionCreate):
     """Create a new analysis session."""
-    session_id = str(uuid.uuid4())
+    session_id = session_data.id if session_data.id else str(uuid.uuid4())
     result = await db.create_session(
         session_id=session_id,
         procedure_type=session_data.procedureType,

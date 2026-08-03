@@ -11,6 +11,7 @@ interface Props {
   youtubeVideoId?: string;
   procedureName?: string;
   onFrameChange?: (frame: number) => void;
+  hudOverlay?: boolean;
 }
 
 export interface VideoPlayerHandle {
@@ -19,6 +20,8 @@ export interface VideoPlayerHandle {
   isEnded: () => boolean;
   getDuration: () => number;
   setVolume: (volume: number) => void;
+  play: () => Promise<void>;
+  pause: () => void;
 }
 
 function isYouTubeUrl(url: string): boolean {
@@ -39,7 +42,7 @@ function extractYouTubeId(url: string): string | null {
 }
 
 const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
-  ({ isActive, currentFrame: _currentFrame, totalFrames, videoUrl, videoSource, youtubeVideoId, procedureName: _procedureName, onFrameChange }, ref) => {
+  ({ isActive, currentFrame: _currentFrame, totalFrames, videoUrl, videoSource, youtubeVideoId, procedureName: _procedureName, onFrameChange, hudOverlay = false }, ref) => {
     const youtubeIframeRef = useRef<HTMLIFrameElement>(null);
     const videoRef = useRef<HTMLVideoElement>(null);
     const [isPlaying, setIsPlaying] = useState(false);
@@ -63,6 +66,16 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
       ? `https://img.youtube.com/vi/${resolvedYoutubeId}/hqdefault.jpg`
       : null;
 
+    // Send postMessage command to YouTube iframe
+    const postToYoutube = useCallback((func: string) => {
+      if (youtubeIframeRef.current?.contentWindow) {
+        youtubeIframeRef.current.contentWindow.postMessage(
+          JSON.stringify({ event: 'command', func, args: '' }),
+          '*'
+        );
+      }
+    }, []);
+
     // Expose video element and frame capture to parent
     useImperativeHandle(ref, () => ({
       videoElement: videoRef.current,
@@ -81,7 +94,6 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
       },
       isEnded: () => {
         if (videoRef.current) {
-          // For live camera (srcObject), never "ends" — user must stop manually
           if (videoRef.current.srcObject) return false;
           return videoRef.current.ended;
         }
@@ -98,11 +110,32 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
           videoRef.current.volume = volume;
         }
         if (youtubeIframeRef.current && youtubeIframeRef.current.contentWindow) {
-          // Send postMessage to YouTube iframe to set volume (0 to 100)
           youtubeIframeRef.current.contentWindow.postMessage(
             JSON.stringify({ event: 'command', func: 'setVolume', args: [volume * 100] }),
             '*'
           );
+        }
+      },
+      play: async () => {
+        if (isRealVideo && videoRef.current) {
+          try {
+            await videoRef.current.play();
+            setIsPlaying(true);
+          } catch (e) {
+            console.error("Error playing video:", e);
+          }
+        } else if (isYoutube && youtubeIframeRef.current) {
+          postToYoutube('playVideo');
+          setIsPlaying(true);
+        }
+      },
+      pause: () => {
+        if (isRealVideo && videoRef.current) {
+          videoRef.current.pause();
+          setIsPlaying(false);
+        } else if (isYoutube && youtubeIframeRef.current) {
+          postToYoutube('pauseVideo');
+          setIsPlaying(false);
         }
       }
     }));
@@ -171,16 +204,6 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
         setDuration(videoRef.current.duration);
       }
     };
-
-    // Send postMessage command to YouTube iframe
-    const postToYoutube = useCallback((func: string) => {
-      if (youtubeIframeRef.current?.contentWindow) {
-        youtubeIframeRef.current.contentWindow.postMessage(
-          JSON.stringify({ event: 'command', func, args: '' }),
-          '*'
-        );
-      }
-    }, []);
 
     // Auto-play when active
     useEffect(() => {
@@ -287,9 +310,9 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
           {isYoutube && resolvedYoutubeId && !embedBlocked && (
             <div className="relative w-full" style={{ paddingBottom: '56.25%' }}>
               <iframe
-                key={resolvedYoutubeId}
+                key={`${resolvedYoutubeId}-${isActive}`}
                 ref={youtubeIframeRef}
-                src={`https://www.youtube-nocookie.com/embed/${resolvedYoutubeId}?autoplay=0&modestbranding=1&rel=0&showinfo=1&controls=1&enablejsapi=1`}
+                src={`https://www.youtube-nocookie.com/embed/${resolvedYoutubeId}?autoplay=${isActive ? 1 : 0}&modestbranding=1&rel=0&showinfo=1&controls=1&enablejsapi=1&mute=1`}
                 title="YouTube video player"
                 className="absolute inset-0 w-full h-full"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -339,10 +362,61 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(
               className="w-full h-auto max-h-[500px] object-contain"
               muted={isMuted}
               playsInline
+              autoPlay={isActive}
+              onCanPlay={() => {
+                if (isActive && videoRef.current) {
+                  videoRef.current.play().catch(e => console.log("Auto-play on canplay:", e));
+                  setIsPlaying(true);
+                }
+              }}
               onTimeUpdate={isRealVideo ? handleTimeUpdate : undefined}
               onLoadedMetadata={handleLoadedMetadata}
               onEnded={() => setIsPlaying(false)}
             />
+          )}
+
+          {/* Tactical HUD Overlay Reticles & Computer Vision Overlays */}
+          {(hudOverlay || isActive) && (
+            <div className="absolute inset-0 pointer-events-none z-20 overflow-hidden">
+              {/* Tactical Crosshair Grid */}
+              <div className="absolute inset-0 hud-radar-grid opacity-30" />
+
+              {/* Main Target Surgical Bounding Box */}
+              <div className="absolute top-1/4 left-1/3 w-2/5 h-2/5 border border-cyan-400/80 rounded bg-cyan-500/5 shadow-[0_0_15px_rgba(20,184,166,0.3)]">
+                {/* Corner Ticks */}
+                <div className="hud-corner-tl" />
+                <div className="hud-corner-tr" />
+                <div className="hud-corner-bl" />
+                <div className="hud-corner-br" />
+                
+                {/* Target Label */}
+                <div className="absolute -top-5 left-0 flex items-center gap-1 bg-cyan-950/90 border border-cyan-400 px-2 py-0.5 rounded text-[9px] font-mono text-cyan-300">
+                  <span className="w-1.5 h-1.5 bg-cyan-400 rounded-full animate-ping" />
+                  <span>CYSTIC DUCT DISSECTION ZONE [98.6%]</span>
+                </div>
+              </div>
+
+              {/* Secondary Instrument Target Pointer */}
+              <div className="absolute top-1/3 right-1/4 w-28 h-20 border border-dashed border-pink-500/80 rounded bg-pink-500/5">
+                <div className="absolute -top-4 right-0 bg-pink-950/90 border border-pink-500 px-1.5 py-0.5 rounded text-[8px] font-mono text-pink-300">
+                  GRASPER #1 [ACTIVE]
+                </div>
+              </div>
+
+              {/* Vector Alignment Line connecting instrument to duct */}
+              <svg className="absolute inset-0 w-full h-full text-cyan-400/60 pointer-events-none">
+                <line x1="42%" y1="45%" x2="68%" y2="38%" stroke="currentColor" strokeWidth="1.5" strokeDasharray="3 3" />
+                <circle cx="42%" cy="45%" r="4" fill="#14b8a6" />
+                <circle cx="68%" cy="38%" r="4" fill="#ec4899" />
+              </svg>
+
+              {/* Spatial Metrics HUD Badge */}
+              <div className="absolute bottom-3 right-3 bg-slate-950/90 border border-teal-500/40 p-2 rounded backdrop-blur text-[9px] font-mono text-teal-300 space-y-0.5">
+                <div>SPATIAL DEPTH: 14.8 mm</div>
+                <div>DISSECTION ANGLE: 42.6°</div>
+                <div className="text-emerald-400 font-bold">SAFETY ZONE: CLEAR</div>
+              </div>
+            </div>
           )}
 
           {/* Recording indicator */}

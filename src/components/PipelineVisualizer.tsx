@@ -1,4 +1,4 @@
-import { Brain, Shield, Crosshair, GraduationCap, Scale, Video, ArrowRight, ArrowDown, Activity, Loader2 } from 'lucide-react';
+import { Brain, Shield, Crosshair, GraduationCap, Scale, Video, ArrowDown, Activity, Loader2 } from 'lucide-react';
 import type { FrameAnalysis } from '../hooks/useAnalysisEngine';
 
 interface Props {
